@@ -1,7 +1,8 @@
 import { Mp4PreRoll } from './mp4-preroll.js?v=0.15.0';
-import { prepareAnalysisFrames } from './analysis-preparation.js?v=0.16.3';
-import { createAnalysisPersonDetector } from './analysis-person-detector.js?v=0.16.3';
-import { getTrainingContext, normalizeJumpIntent } from './training-context.js?v=0.16.3';
+import { clipDuration, selectReviewFrames } from './frame-sampling.js?v=0.17.0';
+import { prepareAnalysisFrames } from './analysis-preparation.js?v=0.17.0';
+import { createAnalysisPersonDetector } from './analysis-person-detector.js?v=0.17.0';
+import { getTrainingContext, normalizeJumpIntent } from './training-context.js?v=0.17.0';
 import { TRAINING_GOALS, LEARNING_STAGES, normalizeTrainingSession, createTrainingSession, createTrainingSessionStore, describeTrainingSession } from './training-session.js?v=0.16.0';
 import { getTrainingProgress } from './coaching-plan.js?v=0.16.0';
 import { ComparisonPlayer } from './comparison-player.js?v=0.16.3';
@@ -9,7 +10,7 @@ import { CameraZoom } from './camera-zoom.js?v=0.7.0';
 import { FrameMotionDetector } from './motion-detector.js?v=0.14.2';
 import { makeVideoFile, canShareVideo, hasVideo, exportVideoBatch } from './video-export.js?v=0.14.0';
 import { VIDEO_MODELS, CATALOG_DATE, DEFAULT_MODEL, getModel } from './model-catalog.js?v=0.13.1';
-import { analyzeFrames, MAX_BODY_BYTES, MAX_FRAME_BYTES } from './analysis-client.js?v=0.16.3';
+import { analyzeFrames, MAX_BODY_BYTES, MAX_FRAME_BYTES } from './analysis-client.js?v=0.17.0';
 import { openVideoReader, seekVideoFrame } from './video-reader.js?v=0.5.4';
 import { JumpTracker } from './tracker.js?v=6764207';
 import { createSettingsStore, isValidApiKey } from './settings-store.js?v=0.16.3';
@@ -24,7 +25,7 @@ let records = [], current = null, currentUrl = null, stream = null, detector = n
 let analysisDetector=null,analysisDetectorPromise=null;
 let preRollBuffer=null,captureStartedAt=0,motionCandidateAt=null;
 let captureTrainingSession=null,captureTrainingJoinedAt=null;
-let detectionActive=false,batchExportBusy=false,clearingRecords=false;
+let detectionActive=false,batchExportBusy=false;
 let armed = false, processing = null, recorder = null, armedAt = 0, recordingStart = 0, departureAt = null;
 let armTimer = null, inferenceTimer = null, wakeLock = null, finishing = false, discardCapture = false, pendingReason = '';
 let keepScreenAwake=false,wakeLockPending=null,wakeLockGeneration=0;
@@ -205,11 +206,12 @@ function renderAttentionIndicator(){
 }
 function renderSettingsStatus(){
  renderAttentionIndicator();
- ui.analysisPrivacy.textContent=apiKey?'已连接百炼模型 · '+(settingsPersisted?'密钥已保存在本机':'密钥暂留本次页面')+(autoAnalyze?' · 已允许每跳自动分析':''):'分析使用抽取的画面和填写的复盘参考。请先设置百炼 API Key。';
+ ui.analysisPrivacy.textContent=apiKey?'百炼 · '+model+' · '+(settingsPersisted?'密钥已保存在本机':'密钥暂留本次页面')+(autoAnalyze?' · 已允许每跳自动分析':''):'分析使用抽取的画面和填写的复盘参考。请先设置百炼 API Key。';
  ui.settingsSaveHint.textContent=settingsPersisted?'模型、对比开关和特别关注会自动保存在此浏览器，下次打开自动恢复。':'本机存储不可用：当前设置仍可使用，但刷新后可能无法恢复。';
 }
 function saveSettings(patch){
  const result=settingsStore.update(patch);
+ if(result.apiKey!==apiKey||result.model!==model)analysisController?.abort();
  ({apiKey,autoAnalyze,model,attention,comparePrevious,persisted:settingsPersisted}=result);
  ui.comparePreviousInput.checked=comparePrevious;if(ui.jumpAttentionInput.value!==attention)ui.jumpAttentionInput.value=attention;
  renderSettingsStatus();return result;
@@ -247,8 +249,14 @@ async function persistRecord(record) {
  catch {record.persisted=false;toast('本地空间不足或存储不可用：本跳暂留内存，请下载重要视频。');return false;}
 }
 async function initializeHistory() {
- try {records=(await dbOp('readonly',s=>s.getAll())).sort((a,b)=>b.createdAt-a.createdAt);records.forEach(r=>r.persisted=true);
-  if(records.length) await selectRecord(records[0]);}
+ try {
+  const stored=await dbOp('readonly',s=>s.getAll());
+  const existing=new Set(records.map(record=>record.id));
+  for(const record of stored){
+   if(!existing.has(record.id)){record.persisted=true;records.push(record);}
+  }
+  records.sort((a,b)=>b.createdAt-a.createdAt);
+  if(records.length&&!current&&!processing&&!armed&&!finishing) await selectRecord(records[0]);}
  catch {toast('当前浏览器无法保存历史记录；仍可拍摄、分析和下载。');}
  ui.reviewCount.textContent=String(records.length);renderHistory();
 }
@@ -362,7 +370,9 @@ async function loadDetector() {
 }
 function drawTarget(rect) {
  const canvas=ui.trackingCanvas,video=ui.cameraVideo;
- canvas.width=Math.round(canvas.clientWidth*devicePixelRatio);canvas.height=Math.round(canvas.clientHeight*devicePixelRatio);
+ const width=Math.round(canvas.clientWidth*devicePixelRatio),height=Math.round(canvas.clientHeight*devicePixelRatio);
+ if(canvas.width!==width)canvas.width=width;
+ if(canvas.height!==height)canvas.height=height;
  const ctx=canvas.getContext('2d');ctx.clearRect(0,0,canvas.width,canvas.height);
  if(!rect||!video.videoWidth)return;
  const scale=Math.min(canvas.width/video.videoWidth,canvas.height/video.videoHeight);
@@ -534,7 +544,7 @@ async function finalizeRecording() {
   const clip={id:crypto.randomUUID(),createdAt:Date.now(),source:'camera',name:'现场拍摄',blob,duration:meta.duration,width:meta.width,height:meta.height,action:detectedAction,actionMode:'auto',actionType:'待识别动作',actionDetail:'',focus:'',trainingSession:captureTrainingSession,trainingJoinedAt:captureTrainingJoinedAt,attention,...(jumpIntent?{jumpIntent}:{}),contentStart:0,contentStartConfirmed:true,preRoll:{seconds:retained.preRollSeconds,triggerOffset:Math.max(0,(departureAt-captureStartedAt)/1000-retained.startTime),motionOffset:Math.max(0,((motionCandidateAt??departureAt)-captureStartedAt)/1000-retained.startTime)},trimStart:0,trimEnd:meta.duration,reason:pendingReason,note:reasons[pendingReason]||'自动检测结束',poster:'',analysis:null};
   clip.poster=await getPoster(blob,clip.trimStart+.1);
   await reviewNewClip(clip);
-  if(shouldAnalyze)setTimeout(()=>{if(current===clip)analyzeCurrent();},0);else if(autoAnalyze&&!apiKey)toast('录像已保存。请在设置中填写百炼模型 Key 后分析。');
+  if(shouldAnalyze)setTimeout(()=>{if(current===clip&&autoAnalyze&&apiKey&&!document.hidden)analyzeCurrent();},0);else if(autoAnalyze&&!apiKey)toast('录像已保存。请在设置中填写百炼模型 Key 后分析。');
  }catch(err){toast('录像处理失败：'+err.message);}
  finally{
   buffer?.dispose();if(preRollBuffer===buffer)preRollBuffer=null;
@@ -561,8 +571,31 @@ async function importVideo(file) {
   const clip={id:crypto.randomUUID(),createdAt:Date.now(),source:'import',name:file.name,blob:file,duration:meta.duration,width:meta.width,height:meta.height,action:goalText(),actionMode:'auto',actionType:'待识别动作',actionDetail:'',focus:'',trainingSession:importedSession,trainingJoinedAt,attention,...(jumpIntent?{jumpIntent}:{}),trimStart:0,trimEnd:Math.min(meta.duration,60),reason:'import',note:'导入的原始视频',poster:'',analysis:null};
   clip.poster=await getPoster(file,.1);
   await reviewNewClip(clip);
-  toast(meta.duration>60?'视频已导入。请先选择其中一跳，最长 60 秒。':'视频已导入，分析时会自动识别动作。');
+  if(clip.persisted)toast(meta.duration>60?'视频已导入。请先选择其中一跳，最长 60 秒。':'视频已导入，分析时会自动识别动作。');
  }catch(err){toast(err.message);}finally{processing=null;renderCaptureActions();ui.importBtn.disabled=false;ui.fileInput.value='';renderRecordTraining();}
+}
+function renderClipMeta(record){
+ ui.clipMeta.textContent=(hasVideo(record)?'':'视频已清理 · ')+record.duration.toFixed(1)+' 秒 · '+(record.width?record.width+' × '+record.height+' · ':'')+record.note+(record.persisted?' · 已保存在本机':' · 暂留当前页面');
+}
+function trimText(time){
+ // Display milliseconds without rounding the playable endpoint past duration.
+ const value=Math.floor(time*1000+1e-8)/1000;
+ return Number.isInteger(value)?value.toFixed(1):String(value);
+}
+function renderTrim(record){
+ ui.trimStart.max=ui.trimEnd.max=record.duration;
+ ui.trimStart.value=trimText(record.trimStart);ui.trimEnd.value=trimText(record.trimEnd);
+ ui.trimLabel.textContent=ui.trimStart.value+'–'+ui.trimEnd.value+' 秒';
+}
+function readTrim(record){
+ const read=(field,original)=>{
+  if(!field.value.trim())return NaN;
+  const value=Number(field.value);
+  // Keep original sub-millisecond precision when a displayed bound was untouched.
+  return value===Number(trimText(original))?original:value;
+ };
+ const start=read(ui.trimStart,record.trimStart),end=read(ui.trimEnd,record.trimEnd);
+ return {start,end,changed:start!==record.trimStart||end!==record.trimEnd};
 }
 async function selectRecord(record,{internal=false}={}) {
  if(armed||(!internal&&(processing||finishing))){toast('请先完成当前拍摄或保存。');return;}
@@ -578,16 +611,18 @@ async function selectRecord(record,{internal=false}={}) {
  ui.clipIntent.hidden=!jumpIntent;
  ui.clipPlannedActionField.hidden=!jumpIntent?.action;ui.clipPlannedAction.textContent=jumpIntent?.action||'';
  ui.clipMasteryField.hidden=!jumpIntent?.mastery;ui.clipMastery.textContent=jumpIntent?.mastery||'';
- ui.clipMeta.textContent=(hasVideo(record)?'':'视频已清理 · ')+record.duration.toFixed(1)+' 秒 · '+(record.width?record.width+' × '+record.height+' · ':'')+record.note+(record.persisted?' · 已保存在本机':' · 暂留当前页面');
- ui.trimStart.max=record.duration;ui.trimEnd.max=record.duration;ui.trimStart.value=record.trimStart.toFixed(1);ui.trimEnd.value=record.trimEnd.toFixed(1);
- ui.trimLabel.textContent=record.trimStart.toFixed(1)+'–'+record.trimEnd.toFixed(1)+' 秒';
- ui.analyzeBtn.disabled=!hasVideo(record);ui.applyTrimBtn.disabled=!hasVideo(record);ui.trimStart.disabled=!hasVideo(record);ui.trimEnd.disabled=!hasVideo(record);ui.reviewVideo.hidden=!hasVideo(record);ui.prevFrameBtn.disabled=!hasVideo(record);ui.nextFrameBtn.disabled=!hasVideo(record);ui.loopBtn.disabled=!hasVideo(record);ui.analysisProgress.hidden=true;ui.analysisError.hidden=true;ui.analysisIdle.hidden=!!record.analysis;
-
+ renderClipMeta(record);
+ renderTrim(record);
+ ui.deleteClipBtn.disabled=false;ui.analyzeBtn.disabled=!hasVideo(record);ui.applyTrimBtn.disabled=!hasVideo(record);ui.trimStart.disabled=!hasVideo(record);ui.trimEnd.disabled=!hasVideo(record);ui.reviewVideo.hidden=!hasVideo(record);ui.prevFrameBtn.disabled=!hasVideo(record);ui.nextFrameBtn.disabled=!hasVideo(record);ui.loopBtn.disabled=!hasVideo(record);ui.analysisProgress.hidden=true;ui.analysisError.hidden=true;ui.analysisIdle.hidden=!!record.analysis;
  updateVideoSaveControls();renderRecordTraining();renderAnalysis();ui.loopBtn.disabled=!hasVideo(record)||comparison.active;renderHistory();ui.reviewCount.textContent=String(records.length);
 }
+function updateHistoryControls(){
+ const busy=batchExportBusy||processing==='delete'||processing==='trim'||analysisBusy;
+ ui.batchExportBtn.disabled=busy||!records.some(hasVideo);
+ ui.clearRecordsBtn.disabled=busy||!records.length;
+}
 function renderHistory() {
- ui.historyList.replaceChildren();ui.historyTotal.textContent=String(records.length);ui.batchExportBtn.disabled=!records.some(hasVideo)||batchExportBusy||clearingRecords;
- ui.clearRecordsBtn.disabled=!records.length||batchExportBusy||clearingRecords;
+ ui.historyList.replaceChildren();ui.historyTotal.textContent=String(records.length);updateHistoryControls();
  for(const record of records){
   const btn=document.createElement('button');btn.className='history-item'+(record===current?' active':'');
   const img=document.createElement('img');if(record.poster)img.src=record.poster;img.alt='';
@@ -597,8 +632,14 @@ function renderHistory() {
  }
 }
 let loopEnabled=true;
+ui.reviewVideo.addEventListener('play',()=>{
+ if(!hasVideo(current)||comparison.active)return;
+ const video=ui.reviewVideo;
+ if(video.currentTime<current.trimStart||video.currentTime>=current.trimEnd)video.currentTime=current.trimStart;
+});
 ui.reviewVideo.addEventListener('timeupdate',()=>{
  if(!hasVideo(current)||comparison.active)return;
+ if(!ui.reviewVideo.paused&&ui.reviewVideo.currentTime<current.trimStart)ui.reviewVideo.currentTime=current.trimStart;
  if(!ui.reviewVideo.paused&&ui.reviewVideo.currentTime>=current.trimEnd-.05){
   if(loopEnabled){ui.reviewVideo.currentTime=current.trimStart;if(!ui.reviewVideo.paused)ui.reviewVideo.play().catch(()=>{});}
   else ui.reviewVideo.pause();
@@ -643,7 +684,7 @@ function renderPracticeFeeling(parent){
  for(const [value,label] of [['easier','更容易'],['same','没区别'],['harder','更难']]){
   const button=appendText(buttons,'button',label);button.type='button';button.setAttribute('aria-pressed',String(record.practiceFeeling===value));button.disabled=analysisBusy;
   button.onclick=async()=>{
-   if(analysisBusy||record!==current)return;
+   if(trainingIsBusy()||record!==current)return;
    if(record.practiceFeeling===value)delete record.practiceFeeling;else record.practiceFeeling=value;
    await persistRecord(record);if(current===record)renderAnalysis();
   };
@@ -694,7 +735,7 @@ function renderAnalysis() {
  }else{
   appendText(result,'p','这是一份旧版报告，重新分析即可生成下一跳的单点建议。');
  }
- if(current.keyframes?.length){const strip=document.createElement('div');strip.className='keyframes';for(const frame of current.keyframes){const btn=document.createElement('button');btn.className='keyframe';const img=document.createElement('img');img.src=frame.dataUrl;img.alt=frame.time.toFixed(1)+'秒画面';appendText(btn,'span',frame.time.toFixed(1)+'s');btn.prepend(img);btn.onclick=()=>reviewAt(frame.time);strip.append(btn);}result.append(strip);}
+ if(current.keyframes?.length){const strip=document.createElement('div');strip.className='keyframes';for(const frame of current.keyframes){const btn=document.createElement('button');btn.className='keyframe';const img=document.createElement('img');img.src=frame.dataUrl;img.alt=frame.time.toFixed(2)+'秒画面';appendText(btn,'span',frame.time.toFixed(2)+'s');btn.prepend(img);btn.onclick=()=>reviewAt(frame.time);strip.append(btn);}result.append(strip);}
  const u=data.usage||{};appendText(result,'div',data.model+(data.frameCount?' · '+data.frameCount+' 张画面':'')+'\n'+(u.total_tokens?u.total_tokens.toLocaleString()+' Token · ':'')+(Number.isFinite(data.estimatedCostCny)?'标价估算 ¥'+data.estimatedCostCny.toFixed(4)+'（免费额度抵扣前）':'未配置此模型单价，费用以百炼账单为准'),'usage');
 }
 async function prepareAnalysisDetector(signal) {
@@ -709,76 +750,92 @@ async function prepareAnalysisDetector(signal) {
  }
  return model||null;
 }
-async function findContentStart(video,start,end,signal,detectPersons) {
- if(!detectPersons)return null;
- const hasPerson=async time=>{
-  if(signal.aborted)throw new DOMException('Aborted','AbortError');
-  await seekVideo(video,time,signal);
-  try{return (await detectPersons(video)).some(item=>item.score>=.38);}catch{return null;}
- };
- for(let time=start;time<end-.15;time+=1){
-  ui.progressDetail.textContent='正在定位有效动作起点 '+(time-start).toFixed(1)+' 秒';
-  const found=await hasPerson(time);
-  if(found===null)return null;
-  if(found){
-   let first=time;
-   for(let t=Math.max(start,time-1);t<time;t+=.25){if(await hasPerson(t)){first=t;break;}}
-   return Math.max(start,first-.25);
-  }
- }
- return start;
-}
 async function extractFrames(record,signal) {
- let start=record.trimStart;const end=record.trimEnd;let duration=end-start;
+ // Person visibility guides sample density only. A first detection can be
+ // well after takeoff and must never redefine the playback/report origin.
+ const start=record.trimStart,end=record.trimEnd,duration=clipDuration(start,end);
  if(duration<0.5||duration>60)throw new Error('请选择 0.5 至 60 秒的片段。');
  const reader=await openVideoReader(record.blob,{signal}),v=reader.video;
  try {
   const localDetector=await prepareAnalysisDetector(signal);
   const detectPersons=localDetector?createAnalysisPersonDetector(localDetector,{createCanvas:()=>document.createElement('canvas')}):undefined;
-  if(!record.preRoll&&!record.contentStartConfirmed){
-   const contentStart=await findContentStart(v,start,end,signal,detectPersons);
-   if(typeof contentStart==='number'&&contentStart>start+.05&&end-contentStart>=.5){
-    start=contentStart;duration=end-start;record.trimStart=start;record.contentStart=start;
-    ui.trimStart.value=start.toFixed(1);ui.trimLabel.textContent=start.toFixed(1)+'–'+end.toFixed(1)+' 秒';
-   }
-   record.contentStartConfirmed=typeof contentStart==='number';
-  }
   return await prepareAnalysisFrames(v,{start,end,signal,seek:seekVideo,maxBodyBytes:MAX_BODY_BYTES,maxFrameBytes:MAX_FRAME_BYTES,
    detectPersons,
    onProgress:({phase,completed,total})=>{
     const labels={scout:'正在定位重点区间',locate:'正在定位人物范围',encode:'正在抽取与裁剪画面'};
     ui.progressTitle.textContent=labels[phase];ui.progressDetail.textContent=completed+' / '+total+' · 在本机处理，原片不上传。';
-    const ranges={scout:[0,15],locate:[15,20],encode:[35,20]},[base,span]=ranges[phase];ui.analysisMeter.value=Math.round(base+span*completed/total);
+    const ranges={scout:[0,15],locate:[15,20],encode:detectPersons?[35,20]:[15,40]},[base,span]=ranges[phase];
+    ui.analysisMeter.value=Math.max(ui.analysisMeter.value,Math.round(base+span*completed/total));
    }});
  }finally{reader.dispose();}
 }
 async function analyzeCurrent() {
  if(!hasVideo(current)){toast('本机视频已清理，无法重新分析。');return;}
  if(!current||analysisBusy||armed||processing||finishing){if(armed||processing||finishing)toast('请先结束拍摄并等待保存完成。');return;}
+ if(readTrim(current).changed){toast('起止时间有修改，请先点击「应用片段」再分析。');return;}
  if(!apiKey){showSettings();toast('先填写自己的百炼模型 Key，再点击分析。');return;}
  const record=current,jumpIntent=normalizeJumpIntent(record.jumpIntent),attentionForRun=attention.trim();
  if(!autoAnalyze){
   const contextNotice=jumpIntent||attentionForRun||record.trainingSession?'复盘请求也会发送填写的学习参考。':'';
   if(!confirm('本次会将同组抽取画面直接发送至阿里云百炼模型两次，分别识别动作和生成复盘，并产生 API 费用。'+contextNotice+'是否继续？'))return;
  }
- const run=++analysisRun;analysisController=new AbortController();analysisBusy=true;ui.jumpAttentionInput.disabled=true;
- comparison.close();ui.compareSection.hidden=true;
+ const run=++analysisRun,controller=new AbortController(),{signal}=controller;
+ const settings={apiKey,model};
  const trainingContext=getTrainingContext({...record,actionMode:'auto'},records);
- const beforeExtraction={trimStart:record.trimStart,trimEnd:record.trimEnd,contentStart:record.contentStart,contentStartConfirmed:record.contentStartConfirmed};
- ui.analysisProgress.hidden=false;ui.analysisIdle.hidden=true;ui.analysisResult.hidden=true;ui.analysisError.hidden=true;ui.analyzeBtn.hidden=true;ui.analysisMeter.value=0;ui.progressTitle.textContent='正在准备画面';renderCaptureActions();ui.importBtn.disabled=true;ui.deleteClipBtn.disabled=true;ui.applyTrimBtn.disabled=true;
- let timer=null;
+ analysisController=controller;analysisBusy=true;
+ comparison.close();ui.compareSection.hidden=true;
+ ui.analysisProgress.hidden=false;ui.analysisIdle.hidden=true;ui.analysisResult.hidden=true;ui.analysisError.hidden=true;
+ ui.analyzeBtn.hidden=true;ui.cancelAnalysisBtn.hidden=false;ui.analysisMeter.value=0;
+ ui.progressTitle.textContent='正在准备画面';ui.progressDetail.textContent='正在本机读取所选片段。';
+ const locked=[ui.jumpAttentionInput,ui.importBtn,ui.deleteClipBtn,ui.applyTrimBtn,ui.trimStart,ui.trimEnd];
+ for(const control of locked)control.disabled=true;
+ renderCaptureActions();updateHistoryControls();
+ let submitted=false;
  try {
-  const prepared=await extractFrames(record,analysisController.signal),frames=prepared.frames;
-  ui.progressTitle.textContent='正在识别动作并复盘';ui.progressDetail.textContent='自动识别动作，分析助滑、起跳与腾空。可先慢放回看。';ui.analysisMeter.value=65;
-  const data=await analyzeFrames({apiKey,model,frames,samplingMetadata:prepared.samplingMetadata,actionMode:'auto',attention:attentionForRun,...(jumpIntent?{jumpIntent}:{}),duration:record.trimEnd-record.trimStart,previousFocus:trainingContext.previousFocus,...(trainingContext.coachingPlan?{coachingPlan:trainingContext.coachingPlan}:{})},{signal:analysisController.signal});
-  data.preparation=prepared.preparation;data.attention=attentionForRun;
+  const prepared=await extractFrames({...record},signal);
+  if(signal.aborted)throw new DOMException('Aborted','AbortError');
+  const {frames,samplingMetadata,preparation}=prepared;
+  const data=await analyzeFrames({
+   ...settings,frames,samplingMetadata,actionMode:'auto',attention:attentionForRun,
+   ...(jumpIntent?{jumpIntent}:{}),duration:clipDuration(record.trimStart,record.trimEnd),previousFocus:trainingContext.previousFocus,
+   ...(trainingContext.coachingPlan?{coachingPlan:trainingContext.coachingPlan}:{})
+  },{signal,onStage:stage=>{
+   submitted=true;
+   const recognizing=stage==='recognition';
+   ui.progressTitle.textContent=recognizing?'正在识别动作 · 1/2':'正在生成四阶段复盘 · 2/2';
+   ui.progressDetail.textContent=frames.length+' 张画面 · '+settings.model+' · 可先慢放回看。';
+   ui.analysisMeter.value=recognizing?65:85;
+  }});
+  if(signal.aborted)throw new DOMException('Aborted','AbortError');
   if(run!==analysisRun)return;
-  data.trainingGoalKey=trainingContext.goalKey;record.trainingContext=trainingContext;record.analysis=data;record.actionMode='auto';record.actionType=data.analysis.recognizedAction?.type||'无法判断';record.action=record.actionType;record.actionDetail='';record.focus='';record.keyframes=Array.from({length:Math.min(8,frames.length)},(_,i)=>frames[Math.round(i*(frames.length-1)/(Math.min(8,frames.length)-1))]);await persistRecord(record);
-  ui.analysisMeter.value=100;updateRecognizedAction(record);renderAnalysis();renderHistory();toast('这一跳的分析已完成。');
+  // The local write is the commit point. Don't offer cancellation during it.
+  analysisController=null;ui.cancelAnalysisBtn.hidden=true;
+  ui.analysisMeter.value=95;ui.progressTitle.textContent='正在保存复盘';
+  ui.progressDetail.textContent='正在写入本机记录。';
+  const actionType=data.analysis.recognizedAction?.type||'无法判断';
+  const keyframes=selectReviewFrames(frames,data.analysis);
+  Object.assign(record,{
+   trainingContext,actionMode:'auto',actionType,action:actionType,actionDetail:'',focus:'',keyframes,
+   analysis:{...data,preparation,attention:attentionForRun,trainingGoalKey:trainingContext.goalKey}
+  });
+  const saved=await persistRecord(record);
+  ui.analysisMeter.value=100;renderClipMeta(record);updateRecognizedAction(record);renderHistory();
+  toast(saved?'这一跳的分析已完成。':'报告未保存，暂留当前页面。请及时导出报告和原片。');
  }catch(err){
-  if(run===analysisRun){Object.assign(record,beforeExtraction);ui.trimStart.value=record.trimStart.toFixed(1);ui.trimEnd.value=record.trimEnd.toFixed(1);ui.trimLabel.textContent=record.trimStart.toFixed(1)+'–'+record.trimEnd.toFixed(1)+' 秒';ui.analysisError.hidden=false;ui.analysisError.textContent=err.name==='AbortError'?'分析已取消或请求超时，视频仍保存在本机。':err.message;ui.analysisIdle.hidden=!!record.analysis;if(record.analysis)renderAnalysis();}
+  if(run===analysisRun){
+   renderTrim(record);
+   const message=err.name==='AbortError'?'分析已取消。':err.message;
+   ui.analysisError.hidden=false;
+   ui.analysisError.textContent=message+(submitted?' 已发出的请求可能产生费用。':'');
+   ui.analysisIdle.hidden=!!record.analysis;
+  }
  }finally{
-  clearTimeout(timer);if(run===analysisRun){analysisBusy=false;ui.jumpAttentionInput.disabled=false;analysisController=null;ui.analysisProgress.hidden=true;ui.analyzeBtn.hidden=false;renderCaptureActions();ui.importBtn.disabled=false;ui.deleteClipBtn.disabled=false;ui.applyTrimBtn.disabled=false;renderAnalysis();}
+  if(run===analysisRun){
+   analysisBusy=false;analysisController=null;
+   for(const control of locked)control.disabled=false;
+   ui.analysisProgress.hidden=true;ui.analyzeBtn.hidden=false;
+   renderCaptureActions();updateHistoryControls();renderAnalysis();
+  }
  }
 }
 function download(blob,name){const a=document.createElement('a');const url=URL.createObjectURL(blob);a.href=url;a.download=name;a.rel='noopener';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),300000);}
@@ -801,7 +858,11 @@ ui.cancelBtn.onclick=()=>finishCapture('manual',true);
 
 ui.importBtn.onclick=ui.emptyImportBtn.onclick=()=>ui.fileInput.click();
 ui.fileInput.onchange=()=>importVideo(ui.fileInput.files[0]);
-ui.captureTab.onclick=()=>setView('capture');ui.reviewTab.onclick=()=>setView('review');
+ui.captureTab.onclick=()=>setView('capture');
+ui.reviewTab.onclick=async()=>{
+ if(!current&&records.length)await selectRecord(records[0]);
+ setView('review');
+};
 ui.settingsBtn.onclick=showSettings;ui.howBtn.onclick=()=>ui.helpDialog.showModal();
 ui.trainingBtn.onclick=()=>{if(!trainingIsBusy())ui.trainingSetup.showModal();};
 ui.attentionBtn.onclick=()=>{if(!ui.attentionBtn.disabled)ui.attentionDialog.showModal();};
@@ -831,14 +892,34 @@ ui.nextJumpBtn.onclick=()=>{
  return armCapture();
 };
 ui.analyzeBtn.onclick=analyzeCurrent;ui.cancelAnalysisBtn.onclick=()=>analysisController?.abort();
+async function editHistory(operation,write){
+ // Use the same lock as import and capture until IndexedDB commits and the
+ // selected record has been refreshed. A late analysis must not revive a deletion.
+ processing=operation;setCaptureControls(false);updateHistoryControls();
+ ui.deleteClipBtn.disabled=ui.applyTrimBtn.disabled=ui.analyzeBtn.disabled=true;
+ ui.trimStart.disabled=ui.trimEnd.disabled=true;
+ try{await write();}
+ finally{
+  processing=null;setCaptureControls(false);updateHistoryControls();
+  ui.deleteClipBtn.disabled=!current;
+  ui.trimStart.disabled=ui.trimEnd.disabled=ui.applyTrimBtn.disabled=ui.analyzeBtn.disabled=!hasVideo(current);
+ }
+}
 ui.applyTrimBtn.onclick=async()=>{
- if(!hasVideo(current)||analysisBusy)return;
- const start=Number(ui.trimStart.value),end=Number(ui.trimEnd.value);
- if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end>current.duration||end-start<0.5||end-start>60){toast('请选择有效片段，时长为 0.5 至 60 秒。');return;}
- current.trimStart=start;current.trimEnd=Math.min(end,current.duration);current.contentStartConfirmed=true;current.analysis=null;current.keyframes=[];
- delete current.trainingContext;delete current.practiceFeeling;
- if(current.actionMode==='auto'){current.actionType='待识别动作';current.action='自动识别动作';}
- await persistRecord(current);await selectRecord(current);toast('分析片段已更新。');
+ if(!hasVideo(current)||analysisBusy||processing||armed||finishing||batchExportBusy)return;
+ const {start,end,changed}=readTrim(current),duration=clipDuration(start,end);
+ if(!changed){renderTrim(current);toast('片段范围没有变化。');return;}
+ if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end>current.duration||duration<0.5||duration>60){toast('请选择有效片段，时长为 0.5 至 60 秒。');return;}
+ if(current.analysis&&!confirm('更改片段会清除本跳的分析报告、练习感受和关键帧，原视频会保留。确定更改？'))return;
+ const record=current;
+ await editHistory('trim',async()=>{
+  record.trimStart=start;record.trimEnd=end;record.contentStart=start;record.contentStartConfirmed=true;
+  record.analysis=null;record.keyframes=[];delete record.trainingContext;delete record.practiceFeeling;
+  if(record.actionMode==='auto'){record.actionType='待识别动作';record.action='自动识别动作';}
+  const saved=await persistRecord(record);
+  await selectRecord(record,{internal:true});
+  if(saved)toast('分析片段已更新。');
+ });
 };
 ui.jumpActionInput.oninput=renderAttentionIndicator;
 ui.jumpMasteryInput.onchange=renderAttentionIndicator;
@@ -878,7 +959,7 @@ function renderBatchList(){
  updateBatchSelection();
 }
 ui.batchExportBtn.onclick=()=>{
- if(armed||processing||finishing||analysisBusy||batchExportBusy||clearingRecords){toast('请先完成当前拍摄或分析，再批量导出。');return;}
+ if(armed||processing||finishing||analysisBusy||batchExportBusy){toast('请先完成当前拍摄或分析，再批量导出。');return;}
  batchSelection=new Set(records.filter(hasVideo).map(record=>record.id));ui.batchDeleteInput.checked=false;renderBatchList();ui.batchExportDialog.showModal();
 };
 ui.batchCloseBtn.onclick=()=>{if(!batchExportBusy)ui.batchExportDialog.close();};
@@ -890,12 +971,14 @@ async function refreshAfterDeletion(deletedIds) {
  batchSelection=new Set([...batchSelection].filter(id=>!deletedIds.has(id)));
  ui.batchVideoList.replaceChildren();
  const next=records.find(record=>record.id===current?.id)||records[0];
- if(next)await selectRecord(next);
+ if(next)await selectRecord(next,{internal:true});
  else {
   current=null;comparison.render(null,[]);ui.compareSection.hidden=true;
   ui.reviewVideo.onloadedmetadata=null;
   if(currentUrl){URL.revokeObjectURL(currentUrl);currentUrl=null;}
-  ui.reviewVideo.pause();ui.reviewVideo.removeAttribute('src');ui.reviewVideo.load();
+  ui.reviewVideo.pause();ui.reviewVideo.removeAttribute('src');ui.reviewVideo.removeAttribute('poster');ui.reviewVideo.load();
+  ui.actionEvidenceList.replaceChildren();ui.actionEvidencePanel.hidden=true;
+  ui.recognizedActionHint.textContent='';ui.clipPlannedAction.textContent='';ui.clipMastery.textContent='';
   ui.reviewContent.hidden=true;ui.reviewEmpty.hidden=false;ui.reviewCount.textContent='0';
   ui.analysisResult.replaceChildren();ui.analysisResult.hidden=true;ui.exportReportBtn.disabled=true;
  }
@@ -922,20 +1005,17 @@ ui.batchSaveBtn.onclick=async()=>{
  }finally{batchExportBusy=false;ui.batchCloseBtn.disabled=false;ui.batchSelectAll.disabled=false;ui.batchDeleteInput.disabled=false;ui.batchSaveBtn.disabled=batchSelection.size===0;for(const label of ui.batchVideoList.children)label.children[0].disabled=false;renderHistory();}
 };
 ui.clearRecordsBtn.onclick=async()=>{
- if(armed||processing||finishing||analysisBusy||batchExportBusy||clearingRecords){toast('请先完成当前操作，再清空记录。');return;}
+ if(armed||processing||finishing||analysisBusy||batchExportBusy){toast('请先完成当前操作，再清空记录。');return;}
  if(!records.length)return;
  const approved=confirm('确定清空本机全部 '+records.length+' 条训练记录？所有视频、分析和记录都将删除，无法恢复。');
  if(!approved)return;
- clearingRecords=true;renderHistory();
- try {
-  await dbOp('readwrite',store=>store.clear());
-  await refreshAfterDeletion(new Set(records.map(record=>record.id)));
+ await editHistory('delete',async()=>{
+  const ids=new Set(records.map(record=>record.id));
+  try{await dbOp('readwrite',store=>store.clear());}
+  catch{toast('清空失败，请重试。');return;}
+  await refreshAfterDeletion(ids);
   toast('本地训练记录已全部清空。');
- } catch(error) {
-  toast('清空失败，请重试。'+(error.message||''));
- } finally {
-  clearingRecords=false;renderHistory();
- }
+ });
 };
 ui.exportReportBtn.onclick=()=>{
  if(!current?.analysis)return;
@@ -944,15 +1024,21 @@ ui.exportReportBtn.onclick=()=>{
  download(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}),'跃练-动作分析.json');
 };
 ui.deleteClipBtn.onclick=async()=>{
- if(!current||analysisBusy)return;if(!confirm('删除这一跳在当前浏览器中的视频和分析？'))return;
- comparison.close();const id=current.id;try{await dbOp('readwrite',s=>s.delete(id));}catch{toast('本地存储不可用，已清除当前页面中的记录。');}
- records=records.filter(r=>r.id!==id);current=null;if(currentUrl){URL.revokeObjectURL(currentUrl);currentUrl=null;}ui.reviewVideo.removeAttribute('src');ui.reviewVideo.load();
- if(records.length)await selectRecord(records[0]);else{ui.reviewContent.hidden=true;ui.reviewEmpty.hidden=false;ui.reviewCount.textContent='0';}
- renderHistory();
+ if(!current||analysisBusy||processing||armed||finishing||batchExportBusy)return;
+ if(!confirm('删除这一跳在当前浏览器中的视频和分析？'))return;
+ const record=current;
+ await editHistory('delete',async()=>{
+  try{await dbOp('readwrite',store=>store.delete(record.id));}
+  catch{
+   if(record.persisted){toast('删除失败，本跳仍保留，请重试。');return;}
+   toast('仅移除了当前页面的记录，未能确认本机存储中的删除结果。');
+  }
+  await refreshAfterDeletion(new Set([record.id]));
+ });
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden){comparison.pause();releaseAwake();detectionActive=false;if(armed)finishCapture('interrupted');else closeCamera();}else if(keepScreenAwake)keepAwake();});
 window.addEventListener('pagehide',()=>{comparison.close();releaseAwake();detectionActive=false;if(armed)finishCapture('interrupted');if(stream&&!armed)closeCamera();});
 window.addEventListener('pageshow',()=>{if(keepScreenAwake&&!document.hidden)keepAwake();if(current&&comparePrevious&&!ui.reviewView.hidden&&!analysisBusy)renderComparison();});
-window.addEventListener('beforeunload',event=>{if(armed||analysisBusy){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(armed||analysisBusy||processing||finishing){event.preventDefault();event.returnValue='';}});
 window.addEventListener('unhandledrejection',event=>{console.warn('An operation could not complete.');});
 initializeHistory();

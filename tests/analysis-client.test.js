@@ -870,6 +870,32 @@ test('unclear unquoted phases do not invalidate sufficient airborne evidence', a
   assert.equal(result.analysis.recognizedAction.evidenceIncomplete, false);
 });
 
+test('a negative cannot rely on just the start or end of a nonuniform airborne sequence',async()=>{
+ const frames=[0,.1,1,1.05,1.1,1.15,1.2,1.45,1.7,1.85,1.9,2,5].map(time=>({time,dataUrl:JPEG}));
+ const trace=frames.map(({time},index)=>[index,time>=1&&time<=2?'air':'surface','back']);
+ const feature=(indices,state='no')=>({state,evidence:indices.map(frameIndex=>({frameIndex,observation:'可见的观察。'}))});
+ for(const name of ['rotation','grab'])for(const indices of [[2,3,4],[5,6,7],[8,9,10,11]]){
+  const raw={rotation:feature([2,7,11]),grab:feature([2,7,11]),[name]:feature(indices)};
+  let calls=0;
+  const result=await analyzeFrames(automaticInput({frames}),{fetchImpl:async(_url,{body})=>{
+   if(++calls===1)return upstream(JSON.stringify({orientationTrace:trace,recognizedAction:raw}));
+   const prompt=JSON.parse(body).messages[1].content[0].text;
+   assert.ok(prompt.includes('"type":"无法判断"'));
+   return upstream(content());
+  }});
+  const action=result.analysis.recognizedAction;
+  assert.equal(action.features[name].state,'uncertain');
+  assert.deepEqual(action.features[name].evidence.map(item=>item.time),indices.map(i=>frames[i].time));
+  assert.equal(action.features[name==='rotation'?'grab':'rotation'].state,'no');
+  assert.equal(action.evidenceIncomplete,true);
+ }
+ const raw={rotation:feature([2,7,11]),grab:feature([3],'yes')};
+ let calls=0;
+ const result=await analyzeFrames(automaticInput({frames}),{fetchImpl:async()=>++calls===1
+  ?upstream(JSON.stringify({orientationTrace:trace,recognizedAction:raw})):upstream(content())});
+ assert.equal(result.analysis.recognizedAction.type,'抓板');
+});
+
 test('invalid timestamps are not rescued by an otherwise complete all-air trace', async () => {
   const raw = recognized('转体', { rotation: { state: 'yes', evidence: [1.5, 2.5, 4.2].map(time => ({ time, observation: '整体朝向表现。' })) } });
   let calls = 0;
@@ -890,4 +916,33 @@ test('phase inconsistency preserves a previous training focus instead of grading
   assert.equal(result.analysis.focusRelation, 'uncertain');
   assert.equal(result.analysis.followUp.status, 'uncertain');
   assert.equal(result.analysis.nextJump.instruction, prior.instruction); assert.equal(result.analysis.nextJump.check, prior.check);
+});
+
+test('recognition and coaching report progress separately, with cancellation before the second dispatch',async()=>{
+ const controller=new AbortController(),stages=[];let calls=0;
+ await rejectsCode(analyzeFrames(automaticInput(),{
+  signal:controller.signal,
+  onStage:stage=>{stages.push(stage);if(stage==='coaching')controller.abort();},
+  fetchImpl:async()=>{calls++;return upstream(recognitionContent(recognized()));}
+ }),'analysis_cancelled');
+ assert.equal(calls,1);assert.deepEqual(stages,['recognition','coaching']);
+});
+
+test('the UTF-8 request budget includes prompts and coaching headroom before any paid request',async()=>{
+ const prefix='data:image/jpeg;base64,',count=24;
+ const withSize=total=>{
+  const bytes=Buffer.alloc(Math.floor((total/count-prefix.length)/4)*3,255);
+  bytes[1]=216;
+  const dataUrl=prefix+bytes.toString('base64');
+  return Array.from({length:count},(_,i)=>({time:i/10,dataUrl}));
+ };
+ for(const model of ['qwen3-vl-plus','qwen3-omni-flash']){
+  let calls=0;
+  const fetchImpl=async()=>{calls++;return upstream();};
+  const frames=withSize(MAX_BODY_BYTES-16*1024);
+  assert.ok(frames[0].dataUrl.length*count<MAX_BODY_BYTES);
+  await rejectsCode(analyzeFrames(automaticInput({model,frames,attention:'看起跳'.repeat(80)}),{fetchImpl}),'payload_too_large');
+  await rejectsCode(analyzeFrames(input({model,frames:withSize(MAX_BODY_BYTES-1024)}),{fetchImpl}),'payload_too_large');
+  assert.equal(calls,0);
+ }
 });

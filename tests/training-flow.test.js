@@ -50,11 +50,11 @@ function fixture({storage={getItem:()=>null,setItem(){},removeItem(){}},navigato
  if(imported.getTrainingContext)globals.getTrainingContext=(...args)=>{events.push('context');return imported.getTrainingContext(...args);};
  const context=vm.createContext(globals);
  vm.runInContext(source.replace(/^import[^\n]+\n/gm,'').replaceAll('import.meta.url',JSON.stringify(appUrl.href))+`\nconst originalExtractor=extractFrames;this.testAPI={
-  analyzeCurrent,selectRecord,renderAnalysis,importVideo,assignCurrentTraining,
-  setup:(items,selected)=>{records=items;current=selected;saveSettings({apiKey:'sk-local-test-only',autoAnalyze:true});},
+  analyzeCurrent,selectRecord,renderAnalysis,importVideo,assignCurrentTraining,initializeHistory,
+  setup:(items,selected)=>{records=items;current=selected;if(selected)renderTrim(selected);saveSettings({apiKey:'sk-local-test-only',autoAnalyze:true});},
   provider:fn=>{analyzeFrames=fn;}, extractor:fn=>{extractFrames=fn;},
   replaceHistory:items=>{records=items;},snapshot:()=>({current,records,analysisBusy}),
-  save:fn=>{persistRecord=fn;},settings:()=>({apiKey,autoAnalyze,model})
+  save:fn=>{persistRecord=fn;},database:fn=>{dbOp=fn;},settings:()=>({apiKey,autoAnalyze,model})
   ,realExtractor:(record,signal)=>originalExtractor(record,signal)
   ,reader:fn=>{openVideoReader=fn;}
   ,localDetector:fn=>{loadAnalysisDetector=fn;analysisDetector=null;analysisDetectorPromise=null;}
@@ -67,7 +67,7 @@ function fixture({storage={getItem:()=>null,setItem(){},removeItem(){}},navigato
  api.extractor(async()=>{events.push('extract');return preparedFrames;});
  api.provider(async payload=>{events.push('provider');requests.push(payload);return report({follow:payload.previousFocus?followUp:null});});
  api.save(async record=>{events.push('persist');saved.push(structuredClone(record));return true;});
- return {api,nodes,speeds,events,requests,saved,htmlWrites,downloads};
+ return {api,nodes,speeds,events,requests,saved,htmlWrites,downloads,confirmWith:fn=>{context.confirm=fn;}};
 }
 
 function settingsStorage(){const values=new Map();return {values,getItem:name=>values.get(name)??null,setItem:(name,value)=>values.set(name,value),removeItem:name=>values.delete(name)};}
@@ -124,6 +124,58 @@ test('applying an imported play range preserves its start in playback and analys
  const prepared=await f.api.realExtractor(current,new AbortController().signal);
  assert.equal(prepared,preparedFrames);assert.equal(f.saved.at(-1).contentStartConfirmed,true);
  assert.equal(current.trimStart,1);assert.equal(current.trimEnd,5);
+});
+
+test('a late first detection never silently trims away an imported approach or takeoff',async()=>{
+ const f=fixture(),item=clip('late',1);item.source='import';
+ const video=Object.assign(new EventTarget(),{duration:6,currentTime:0,readyState:2,videoWidth:720,videoHeight:1280});
+ f.api.reader(async()=>({video,dispose(){}}));
+ f.api.localDetector(async()=>({detectForVideo:()=>({detections:video.currentTime<3?[]:[
+  {boundingBox:{originX:72,originY:128,width:144,height:256},categories:[{score:.9}]}
+ ]})}));
+ let range;
+ f.api.preparer(async(_video,{start,end})=>{range=[start,end];return preparedFrames;});
+ await f.api.realExtractor(item,new AbortController().signal);
+ assert.deepEqual(range,[0,6]);assert.equal(item.trimStart,0);
+});
+
+test('reapplying a displayed trim keeps the exact duration, report, snapshot and keyframes',async()=>{
+ for(const duration of [6,6.07951,6.03421]){
+  const f=fixture(),item=clip('same',1,{analysis:report()});
+  item.duration=item.trimEnd=duration;item.trainingContext={previousFocus:null};item.keyframes=[frames[0]];
+  f.api.setup([item],item);await f.api.selectRecord(item);
+  const before=structuredClone(item);
+  f.confirmWith(()=>assert.fail('unchanged ranges need no confirmation'));
+  await f.nodes.applyTrimBtn.onclick();
+  assert.deepEqual(item,before);assert.equal(f.saved.length,0);
+  assert.doesNotMatch(f.nodes.toast.textContent,/请选择有效片段/);
+ }
+});
+
+test('pending trim edits cannot send the wrong interval or discard a report without confirmation',async()=>{
+ const f=fixture(),item=clip('edited',1,{analysis:report()});item.duration=item.trimEnd=6.07951;
+ item.trainingContext={previousFocus:null};item.keyframes=[frames[0]];
+ f.api.setup([item],item);await f.api.selectRecord(item);
+ f.nodes.trimStart.value='1.125';
+ await f.api.analyzeCurrent();
+ assert.equal(f.requests.length,0);assert.equal(f.saved.length,0);
+ f.confirmWith(()=>false);await f.nodes.applyTrimBtn.onclick();
+ assert.equal(item.trimStart,0);assert.ok(item.analysis);assert.equal(f.saved.length,0);
+ f.confirmWith(()=>true);await f.nodes.applyTrimBtn.onclick();
+ assert.equal(item.trimStart,1.125);assert.equal(item.trimEnd,6.07951);
+ assert.equal(item.analysis,null);assert.equal(item.keyframes.length,0);assert.ok(!item.trainingContext);
+ assert.equal(f.saved.length,1);
+});
+
+test('a blank start is invalid and playback resumes within the chosen interval',async()=>{
+ const f=fixture(),item=clip('play',1);item.trimStart=1.5;item.trimEnd=4.5;
+ f.api.setup([item],item);await f.api.selectRecord(item);
+ f.nodes.trimStart.value='';await f.nodes.applyTrimBtn.onclick();
+ assert.equal(f.saved.length,0);assert.equal(item.trimStart,1.5);
+ for(const time of [0,4.5,5]){
+  f.nodes.reviewVideo.currentTime=time;f.nodes.reviewVideo.dispatchEvent(new Event('play'));
+  assert.equal(f.nodes.reviewVideo.currentTime,1.5);
+ }
 });
 
 test('an imported jump keeps its own learning references in review, analysis and export',async()=>{
@@ -267,7 +319,7 @@ test('follow-up renders frozen cue and evidence as text between stages and the o
  }
 });
 
-test('failed analysis rolls back provisional automatic trimming and retains the original report, cue and keyframes',async()=>{
+test('an extractor cannot mutate the active range on failure or discard its report, cue and keyframes',async()=>{
  const oldReport=report({instruction:'原来的下一跳建议'}),current=clip('current',2000,{analysis:oldReport});
  const oldContext={goalKey:oldReport.trainingGoalKey,previousFocus:{sourceId:'older',sourceCreatedAt:500,instruction:'原来的训练重点',check:'原来的检查标准'}};
  const oldKeyframes=[{time:.4,dataUrl:frames[2].dataUrl}];
@@ -336,6 +388,42 @@ test('attention is frozen while analysis is running and restored after extractio
  f.nodes.jumpAttentionInput.value='分析期间改动';f.nodes.jumpAttentionInput.oninput();assert.equal(current.attention,'关注本跳舒展');gate.resolve(preparedFrames);await pending;
  assert.equal(f.requests[0].attention,'关注本跳舒展');assert.equal(current.analysis.attention,'关注本跳舒展');assert.equal(f.nodes.jumpAttentionInput.disabled,false);assert.equal(f.nodes.attentionBtn.disabled,false);
  f.api.extractor(async()=>{throw Error('提取失败');});await f.api.analyzeCurrent();assert.equal(f.nodes.jumpAttentionInput.disabled,false);assert.equal(current.analysis.attention,'关注本跳舒展');
+});
+
+test('changing credentials or model during extraction cancels instead of sending with new settings',async()=>{
+ for(const change of ['clear','model']){
+  const f=fixture(),item=clip('settings',10),gate=deferred();
+  f.api.setup([item],item);await f.api.selectRecord(item);
+  f.api.extractor(()=>gate.promise);
+  const task=f.api.analyzeCurrent();await settleUntil(()=>f.api.snapshot().analysisBusy);
+  assert.equal(f.nodes.trimStart.disabled,true);assert.equal(f.nodes.trimEnd.disabled,true);
+  if(change==='clear')f.nodes.clearKeyBtn.onclick();
+  else {f.nodes.modelSelect.value='qwen3-vl-plus';f.nodes.modelSelect.onchange();}
+  gate.resolve(preparedFrames);await task;
+  assert.equal(f.requests.length,0);assert.equal(f.saved.length,0);
+  assert.equal(f.nodes.trimStart.disabled,false);assert.equal(f.nodes.trimEnd.disabled,false);
+  assert.match(f.nodes.analysisError.textContent,/取消/);
+ }
+});
+
+test('a late successful response after cancel never replaces a saved report',async()=>{
+ const f=fixture(),original=report(),item=clip('late',1,{analysis:original}),gate=deferred();
+ f.api.setup([item],item);await f.api.selectRecord(item);
+ f.api.provider(payload=>{f.requests.push(payload);return gate.promise;});
+ const task=f.api.analyzeCurrent();await settleUntil(()=>f.requests.length===1);
+ f.nodes.cancelAnalysisBtn.onclick();gate.resolve(report({type:'转体'}));await task;
+ assert.equal(item.analysis,original);assert.equal(f.saved.length,0);
+ assert.match(f.nodes.analysisError.textContent,/取消/);
+});
+
+test('failed persistence leaves an explicit temporary report and export, without a saved status',async()=>{
+ const f=fixture(),item=clip('quota',100);item.persisted=true;
+ f.api.setup([item],item);await f.api.selectRecord(item);
+ f.api.save(async record=>{record.persisted=false;return false;});
+ await f.api.analyzeCurrent();
+ assert.ok(item.analysis);assert.equal(f.nodes.exportReportBtn.disabled,false);
+ assert.match(f.nodes.clipMeta.textContent,/暂留当前页面/);
+ assert.match(f.nodes.toast.textContent,/未保存|暂留/);
 });
 
 test('comparison preference restores independently of model credentials and opens without a page toggle',async()=>{
@@ -443,4 +531,73 @@ test('review opens the system save menu when the original video can be shared',a
  assert.equal(f.nodes.shareVideoBtn.disabled,false);assert.equal(f.nodes.shareVideoBtn.textContent,'保存到相册');
  await f.nodes.shareVideoBtn.onclick();assert.equal(f.downloads.length,0);assert.equal(shared.length,1);
  assert.equal(await shared[0].files[0].text(),await item.blob.text());
+});
+
+test('stored thumbnails include the exact stage anchors, coaching cue and grab contact in clip order',async()=>{
+ const f=fixture(),item=clip('keyframes',1);
+ const sequence=Array.from({length:40},(_,i)=>({time:i/10,dataUrl:'image'+i}));
+ const response=report({schemaVersion:6,follow:null,type:'抓板'});
+ response.analysis.stages.forEach((stage,i)=>stage.time=[.3,1.2,1.8,2.5][i]);
+ response.analysis.nextJump.time=1.9;
+ response.analysis.recognizedAction.features={grab:{state:'yes',evidence:[{time:2.2,observation:'接触'}]}};
+ f.api.setup([item],item);
+ f.api.extractor(async()=>({...preparedFrames,frames:sequence}));
+ f.api.provider(async()=>response);
+ await f.api.analyzeCurrent();
+ const times=Array.from(item.keyframes,frame=>frame.time);
+ assert.equal(times.length,8);assert.deepEqual(times,[...new Set(times)].sort((a,b)=>a-b));
+ for(const time of [.3,1.2,1.8,1.9,2.2,2.5])assert.ok(times.includes(time));
+ assert.ok(item.keyframes.every(frame=>sequence.includes(frame)));
+});
+
+test('deletion serializes with analysis, capture and trimming and releases the last report',async()=>{
+ for(const name of ['deleteClipBtn','clearRecordsBtn']){
+  const f=fixture(),item=clip('deleting',1,{analysis:report()}),gate=deferred();
+  f.api.setup([item],item);await f.api.selectRecord(item);
+  f.api.database(()=>gate.promise);
+  const deleting=f.nodes[name].onclick();
+  assert.equal(f.nodes.nextJumpBtn.disabled,true);
+  await f.api.analyzeCurrent();assert.equal(f.requests.length,0);
+  f.nodes.trimStart.value='1';await f.nodes.applyTrimBtn.onclick();assert.equal(f.saved.length,0);
+  gate.resolve();await deleting;
+  assert.equal(f.api.snapshot().current,null);assert.equal(f.api.snapshot().records.length,0);
+  assert.equal(f.nodes.analysisResult.children.length,0);assert.equal(f.nodes.exportReportBtn.disabled,true);
+  assert.equal(f.nodes.armBtn.disabled,false);assert.equal(f.nodes.importBtn.disabled,false);
+ }
+});
+test('failed removal of a saved clip keeps it visible so deletion can be retried',async()=>{
+ const f=fixture(),item=clip('retained',1,{analysis:report()});item.persisted=true;
+ f.api.setup([item],item);await f.api.selectRecord(item);
+ f.api.database(async()=>{throw Error('transaction aborted');});
+ await f.nodes.deleteClipBtn.onclick();
+ assert.equal(f.api.snapshot().current,item);assert.equal(f.api.snapshot().records.length,1);
+ assert.match(f.nodes.toast.textContent,/删除失败/);
+ assert.equal(f.nodes.nextJumpBtn.disabled,false);
+});
+
+test('a new import after deleting the final record has working review controls',async()=>{
+ const f=fixture(),item=clip('last',1);
+ f.api.setup([item],item);await f.api.selectRecord(item);f.api.database(async()=>{});
+ await f.nodes.deleteClipBtn.onclick();
+ f.api.importProcessing(async()=>({duration:6,width:720,height:1280}));
+ await f.api.importVideo(new Blob(['new'],{type:'video/mp4'}));
+ for(const name of ['deleteClipBtn','applyTrimBtn','analyzeBtn','trimStart','trimEnd'])assert.equal(f.nodes[name].disabled,false);
+});
+
+test('a late history load merges with a new record without replacing the active jump',async()=>{
+ const f=fixture(),older=clip('older',1),newer=clip('new',2),gate=deferred();
+ f.api.database(()=>gate.promise);
+ const loading=f.api.initializeHistory();
+ f.api.setup([newer],newer);await f.api.selectRecord(newer);
+ gate.resolve([older,structuredClone(newer)]);await loading;
+ assert.equal(f.api.snapshot().current,newer);
+ assert.deepEqual(Array.from(f.api.snapshot().records,item=>item.id),['new','older']);
+ assert.equal(f.nodes.reviewCount.textContent,'2');
+});
+
+test('decimal endpoints exactly half a second apart stay valid from trim through dispatch',async()=>{
+ const f=fixture(),item=clip('half',1);f.api.setup([item],item);await f.api.selectRecord(item);
+ f.nodes.trimStart.value='0.2';f.nodes.trimEnd.value='0.7';await f.nodes.applyTrimBtn.onclick();
+ assert.equal(item.trimStart,.2);assert.equal(item.trimEnd,.7);
+ await f.api.analyzeCurrent();assert.equal(f.requests[0].duration,.5);
 });

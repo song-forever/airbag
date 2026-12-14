@@ -1,4 +1,4 @@
-import { getScoutFrameTimes, getAdaptiveFrameTimes } from './frame-sampling.js?v=0.16.2';
+import { clipDuration, getScoutFrameTimes, getAdaptiveFrameTimes } from './frame-sampling.js?v=0.17.0';
 import { planSubjectCrops, estimateAirborneWindow, estimateSubjectWindow } from './subject-crop.js?v=0.13.1';
 import { encodeFrame, getFrameByteBudget } from './frame-encoding.js';
 import { createMotionScout, estimateMotionEpisode } from './sampling-motion.js?v=0.16.2';
@@ -61,7 +61,7 @@ export async function prepareAnalysisFrames(video, {
   encode = encodeFrame, yieldTask = yieldControl,
 } = {}) {
   checkAbort(signal);
-  const duration = end - start;
+  const duration = clipDuration(start, end);
   if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end > video.duration + .001
       || !Number.isInteger(video.videoWidth) || !Number.isInteger(video.videoHeight)
       || video.videoWidth <= 0 || video.videoHeight <= 0 || typeof seek !== 'function') throw new RangeError('Invalid video analysis input');
@@ -88,11 +88,12 @@ export async function prepareAnalysisFrames(video, {
     return observation;
   }
   const motionScout = createMotionScout({ createCanvas }), motionObservations = [];
-  async function scout(total, collectMotion = false) {
-    for (let i = 0; i < scoutTimes.length; i++) {
-      await observe(scoutTimes[i]);
+  async function scout(times, collectMotion = false) {
+    const total = scoutCount + times.length;
+    for (const time of times) {
+      await observe(time);
       if (collectMotion) {
-        const motion = motionScout.observe(video, scoutTimes[i]);
+        const motion = motionScout.observe(video, time);
         if (motion) motionObservations.push(motion);
       }
       scoutCount++; progress('scout', scoutCount, total);
@@ -104,16 +105,22 @@ export async function prepareAnalysisFrames(video, {
     return stats.detected + stats.interpolated;
   }
   try {
-    await scout(scoutTimes.length, true);
+    await scout(scoutTimes, true);
   } finally { motionScout.dispose(); }
   if (hasDetector) {
-    if (fullFrameDetector) {
+    if (fullFrameDetector && video.videoWidth !== video.videoHeight) {
       const fullObservations = observations, fullTracked = trackedScoutCount();
       // Preserve an established full-view trajectory. Tiled detections may
       // otherwise seed a different foreground subject before the actual jump.
       if (fullTracked < 3) {
-        observations = new Map(); activeDetector = detectPersons;
-        await scout(scoutTimes.length * 2);
+        // Preserve the map's chronological order and full-view hits. Only
+        // missing observations benefit from another seek and the tiled pass.
+        const canReuse = typeof detectPersons.tilesOnly === 'function';
+        const missing = canReuse ? scoutTimes.filter(time => !fullObservations.get(time).detections.length) : scoutTimes;
+        observations = new Map(fullObservations);
+        activeDetector = canReuse ? detectPersons.tilesOnly.bind(detectPersons) : detectPersons;
+        await scout(missing);
+        activeDetector = detectPersons;
         if (trackedScoutCount() <= fullTracked) {
           observations = fullObservations; activeDetector = fullFrameDetector;
         }
@@ -132,11 +139,13 @@ export async function prepareAnalysisFrames(video, {
   // With no reliable window, retain the complete seekable clip rather than
   // assuming that its middle contains the jump. The dense-frame cap still holds.
   const sampling = getAdaptiveFrameTimes(duration, window ? { window } : {});
-  for (let i = 0; i < sampling.times.length; i++) {
-    const time = sampling.times[i];
-    if (!observations.has(time)) await observe(time);
-    progress('locate', i + 1, sampling.times.length);
-    await yieldTask(); checkAbort(signal);
+  if (hasDetector) {
+    for (let i = 0; i < sampling.times.length; i++) {
+      const time = sampling.times[i];
+      if (!observations.has(time)) await observe(time);
+      progress('locate', i + 1, sampling.times.length);
+      await yieldTask(); checkAbort(signal);
+    }
   }
   const ordered = [...observations.values()].sort((a, b) => a.time - b.time);
   const plan = planSubjectCrops(ordered, { width: video.videoWidth, height: video.videoHeight });
@@ -156,8 +165,10 @@ export async function prepareAnalysisFrames(video, {
     // A bounded image size keeps up to 96 images within the older models'
     // context limits. Enlargement changes presentation, not source detail.
     const scale = 512 / Math.max(source.width, source.height);
-    canvas.width = Math.max(12, Math.round(source.width * scale));
-    canvas.height = Math.max(12, Math.round(source.height * scale));
+    const width = Math.max(12, Math.round(source.width * scale));
+    const height = Math.max(12, Math.round(source.height * scale));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     context.drawImage(video, source.x, source.y, source.width, source.height, 0, 0, canvas.width, canvas.height);
     const dataUrl = await encode(canvas, { maxBytes: frameBudget, createCanvas, signal, yieldControl: yieldTask });
     checkAbort(signal);

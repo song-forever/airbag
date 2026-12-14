@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareAnalysisFrames } from '../src/analysis-preparation.js';
+import { createAnalysisPersonDetector } from '../src/analysis-person-detector.js';
 import { planSubjectCrops, estimateAirborneWindow } from '../src/subject-crop.js';
 import { getScoutFrameTimes, getAdaptiveFrameTimes } from '../src/frame-sampling.js';
 const JPEG='data:image/jpeg;base64,/9j/4AECA//Z';
@@ -73,6 +74,45 @@ test('a short visibility track before flight is not treated as the end of the ac
  assert.ok(r.samplingMetadata.denseWindow.end>=9.5);
  assert.ok(r.frames.filter(frame=>frame.time>=9.14&&frame.time<=9.25).length>=2);
  assert.ok(r.frames.length<=96);
+});
+test('without a person detector there is only the motion scout and a single encoding pass',async()=>{
+ const f=fixture({start:2,end:8.2,detector:false});
+ const {frames}=await prepareAnalysisFrames(f.video,f.options);
+ assert.deepEqual(f.seeks,[...getScoutFrameTimes(8.2-2).map(time=>2+time),...frames.map(frame=>2+frame.time)]);
+ assert.ok(f.events.every(event=>event.phase==='scout'||event.phase==='encode'));
+});
+
+test('tile recovery reuses full-frame observations, checking only missing times and never repeating square views',async()=>{
+ for(const square of [false,true]){
+  const f=fixture({detector:false});
+  if(square)f.video.videoHeight=f.video.videoWidth;
+  const scouts=getScoutFrameTimes(6.2),full=[],tiles=[];
+  const person={boundingBox:{originX:100,originY:100,width:100,height:200},categories:[{score:.9}]};
+  f.options.detectPersons=createAnalysisPersonDetector({detectForVideo(source){
+   const time=f.video.currentTime;
+   (source===f.video?full:tiles).push(time);
+   return {detections:time===scouts[0]?[person]:[]};
+  }},{createCanvas:f.options.createCanvas});
+  const {frames,preparation}=await prepareAnalysisFrames(f.video,f.options);
+  assert.equal(new Set(full).size,full.length);
+  assert.deepEqual(tiles,square?[]:scouts.slice(1).flatMap(time=>[time,time]));
+  assert.equal(preparation.scoutCount,scouts.length+(square?0:scouts.length-1));
+  assert.ok(frames.every(frame=>!frame.crop));
+ }
+});
+
+test('recovered tiles are used for later samples when they improve coverage',async()=>{
+ const f=fixture({detector:false}),scouts=getScoutFrameTimes(6.2),full=[],tiles=[];
+ f.options.detectPersons=createAnalysisPersonDetector({detectForVideo(source){
+  const time=f.video.currentTime;
+  (source===f.video?full:tiles).push(time);
+  const visible=source!==f.video&&tiles.length%2===1;
+  return {detections:visible?[{boundingBox:{originX:200,originY:200,width:80,height:160},categories:[{score:.9}]}]:[]};
+ }},{createCanvas:f.options.createCanvas});
+ const result=await prepareAnalysisFrames(f.video,f.options);
+ assert.equal(full.length,new Set(full).size);
+ assert.ok(tiles.length>scouts.length*2);
+ assert.ok(result.samplingMetadata.croppedFrameCount>0);
 });
 test('trimmed video seeks use absolute times but returned evidence times remain clip-relative',async()=>{
  const f=fixture({start:2,end:8.2}),r=await prepareAnalysisFrames(f.video,f.options);
@@ -273,4 +313,10 @@ test('a genuine arc keeps its original candidate window and adaptive timestamps'
  assert.equal(result.samplingMetadata.windowSource,'detected');
  assert.deepEqual(result.samplingMetadata.denseWindow,expected.denseWindow);
  assert.deepEqual(result.frames.map(frame=>frame.time),expected.times);
+});
+
+test('subtraction noise at the minimum trim duration does not reject a valid selection',async()=>{
+ const f=fixture({start:.2,end:.7,detector:false});
+ const result=await prepareAnalysisFrames(f.video,f.options);
+ assert.ok(result.frames.length>=4);assert.ok(f.seeks.every(time=>time>=.2&&time<.7));
 });

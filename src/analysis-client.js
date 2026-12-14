@@ -1,8 +1,8 @@
 import { deriveRecognizedAction } from './action-recognition.js?v=0.16.3';
 import { DEFAULT_MODEL, getModel } from './model-catalog.js?v=0.13.1';
-import { MAX_ANALYSIS_FRAMES } from './frame-sampling.js';
+import { MAX_ANALYSIS_FRAMES } from './frame-sampling.js?v=0.17.0';
 import { normalizeCoachingPlan } from './coaching-plan.js?v=0.16.0';
-import { normalizeJumpIntent } from './training-context.js?v=0.16.3';
+import { normalizeJumpIntent } from './training-context.js?v=0.17.0';
 export { DEFAULT_MODEL } from './model-catalog.js?v=0.13.1';
 /**
  * Browser-only Qwen client for a static HTTPS site.
@@ -346,19 +346,26 @@ function parseRecognition(content, frames) {
     ...(Object.hasOwn(observed, 'otherAction') ? { otherAction: withFrameTimes(observed.otherAction) } : {}) };
   const recognized = deriveRecognizedAction(timedObservation, frames);
   const guarded = { ...timedObservation };
-  let inconsistentPhase = false;
+  const airTimes = trace.filter(([, phase]) => phase === 'air').map(([index]) => frames[index].time);
+  const airborne = new Set(airTimes);
+  const midpoint = airTimes.length ? (airTimes[0] + airTimes.at(-1)) / 2 : null;
+  let incomplete = false;
   for (const name of ['rotation', 'grab']) {
     const feature = recognized.features[name];
     if (feature.state === 'uncertain') continue;
-    if (feature.evidence.some(item => trace[frames.findIndex(frame => frame.time === item.time)][1] !== 'air')) {
+    // Three consecutive early frames cannot rule out a later turn or grab.
+    // Use elapsed time, since the spacing of submitted images is nonuniform.
+    const oneSidedNegative = feature.state === 'no'
+      && (feature.evidence[0].time >= midpoint || feature.evidence.at(-1).time <= midpoint);
+    if (oneSidedNegative || feature.evidence.some(item => !airborne.has(item.time))) {
       guarded[name] = { ...feature, state: 'uncertain' };
-      inconsistentPhase = true;
+      incomplete = true;
     }
   }
   // This checks consistency within the model's own observations, not whether
   // its phase labels are visually correct. It never infers a turn from facing.
   // Keep bounded references but do not send contradictory certainty to coaching.
-  if (inconsistentPhase) return { ...deriveRecognizedAction(guarded, frames), evidenceIncomplete: true };
+  if (incomplete) return { ...deriveRecognizedAction(guarded, frames), evidenceIncomplete: true };
   // The trace remains internal; coaching receives only the derived recognition.
   return recognized;
 }
@@ -457,22 +464,26 @@ async function readResponseJson(response,signal) {
  * Returns a single structured suggestion; render all strings with textContent.
  * timeoutMs is capped at 90 s and exists to permit deterministic timeout tests.
  */
-export async function analyzeFrames(payload, { signal, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export async function analyzeFrames(payload, { signal, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS, onStage } = {}) {
   if (signal?.aborted) throw cancelled();
   const validated = validatePayload(payload);
-  const encodeRequest = (request, reserveBytes = 0) => {
-    const body = JSON.stringify(request);
-    if (new TextEncoder().encode(body).byteLength + reserveBytes > MAX_BODY_BYTES) {
+  // Each validated JPEG URL appears exactly once, as unescaped ASCII, in both
+  // the image and Omni formats. Measure only the remaining JSON in UTF-8 so
+  // preflight never allocates a second full set of images or a 15 MiB buffer.
+  const imageBytes = validated.frames.reduce((sum, frame) => sum + frame.dataUrl.length, 0);
+  const envelope = { ...validated, frames: validated.frames.map(frame => ({ ...frame, dataUrl: '' })) };
+  const checkSize = (recognition, reserveBytes = 0) => {
+    const json = JSON.stringify(makeProviderPayload(envelope, recognition));
+    if (imageBytes + new TextEncoder().encode(json).byteLength + reserveBytes > MAX_BODY_BYTES) {
       throw problem('payload_too_large', '分析素材过大，请缩短片段或降低抽帧画面的尺寸。');
     }
-    return body;
   };
-  const firstBody = encodeRequest(makeProviderPayload(validated));
+  checkSize(null);
   if (validated.actionMode === 'auto') {
     // Check the larger coaching request before either paid call. A sanitized
     // recognition has at most twelve 160-character observations; reserve its
     // maximum encoded size, then check the actual second body again below.
-    encodeRequest(makeProviderPayload(validated, { type: '无法判断' }), 16 * 1024);
+    checkSize({ type: '无法判断' }, 16 * 1024);
   }
   const controller = new AbortController();
   let timedOut = false;
@@ -481,12 +492,13 @@ export async function analyzeFrames(payload, { signal, fetchImpl = fetch, timeou
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) controller.abort();
   try {
-    const request = async body => {
+    const request = async recognition => {
+      onStage?.(validated.actionMode === 'auto' && !recognition ? 'recognition' : 'coaching');
       if (controller.signal.aborted) throw cancelled();
       const response = await fetchImpl(QWEN_ENDPOINT, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${validated.apiKey}` },
-        body,
+        body: JSON.stringify(makeProviderPayload(validated, recognition)),
         mode: 'cors',
         credentials: 'omit',
         redirect: 'error',
@@ -501,12 +513,13 @@ export async function analyzeFrames(payload, { signal, fetchImpl = fetch, timeou
       if (controller.signal.aborted) throw cancelled();
       return data;
     };
-    const first = await request(firstBody);
+    const first = await request(null);
     let lockedRecognition = null, coaching = first;
     const usages = [parseUsage(first.usage)];
     if (validated.actionMode === 'auto') {
       lockedRecognition = parseRecognition(first?.choices?.[0]?.message?.content, validated.frames);
-      coaching = await request(encodeRequest(makeProviderPayload(validated, lockedRecognition)));
+      checkSize(lockedRecognition);
+      coaching = await request(lockedRecognition);
       usages.push(parseUsage(coaching.usage));
     }
     const analysis = parseAnalysis(coaching?.choices?.[0]?.message?.content, validated.frames, validated.previousFocus, validated.actionMode, lockedRecognition, validated.coachingPlan);

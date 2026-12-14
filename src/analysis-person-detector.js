@@ -59,30 +59,33 @@ export function createAnalysisPersonDetector(detector, {
     lastTimestamp = Math.max(Number.isFinite(value) && value >= 0 ? value : 0, lastTimestamp + 1);
     return lastTimestamp;
   };
-  const detectPersons = async (video, { allowTiles = true } = {}) => {
+  const detectPersons = async (video, { allowTiles = true, tilesOnly = false } = {}) => {
     const width = video?.videoWidth, height = video?.videoHeight;
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height)
         || width <= 0 || height <= 0 || width > 16384 || height > 16384) return [];
-    let full;
-    try { full = normalize(detector.detectForVideo(video, timestamp()), { x: 0, y: 0, width, height }, width, height); }
-    catch { return []; }
-    if (full.length || !allowTiles) return full;
+    if (!tilesOnly) {
+      let full;
+      try { full = normalize(detector.detectForVideo(video, timestamp()), { x: 0, y: 0, width, height }, width, height); }
+      catch { return []; }
+      if (full.length || !allowTiles) return full;
+    }
     const rectangles = tileRectangles(width, height);
-    if (!rectangles.length) return full;
+    if (!rectangles.length) return [];
     const found = [];
     try {
       if (!canvas) { canvas = createCanvas(); context = canvas?.getContext('2d', { alpha: false }); }
-      if (!context) return full;
+      if (!context) return [];
       for (let tile = 0; tile < rectangles.length; tile++) {
         const rect = rectangles[tile];
         try {
-          canvas.width = rect.width; canvas.height = rect.height;
+          if (canvas.width !== rect.width) canvas.width = rect.width;
+          if (canvas.height !== rect.height) canvas.height = rect.height;
           context.drawImage(video, rect.x, rect.y, rect.width, rect.height, 0, 0, rect.width, rect.height);
           const boxes = normalize(detector.detectForVideo(canvas, timestamp()), rect, width, height);
           found.push(...boxes.map(box => ({ box, tile })));
         } catch { /* A failing tile leaves other observations usable; no guessed box. */ }
       }
-    } catch { return full; }
+    } catch { return []; }
     finally {
       // Reuse the canvas object, but do not retain this video frame's pixels.
       if (canvas) { canvas.width = 0; canvas.height = 0; }
@@ -96,8 +99,9 @@ export function createAnalysisPersonDetector(detector, {
     }
     return kept.map(item => item.box);
   };
-  // Scout planning can commit an entire clip to the original full-frame track.
-  // Both entry points share the model clock, including when mixed in one pass.
+  // A second scout pass already knows which full views were empty. All entry
+  // points use the same model clock, including mixed full and tile calls.
   detectPersons.fullFrame = video => detectPersons(video, { allowTiles: false });
+  detectPersons.tilesOnly = video => detectPersons(video, { tilesOnly: true });
   return detectPersons;
 }

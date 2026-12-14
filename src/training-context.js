@@ -2,7 +2,7 @@ const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 const goalText=value=>typeof value==='string'?value.trim().replace(/\s+/g,' '):'';
 const cueText=(value,max)=>typeof value==='string'&&value.trim()&&value.trim().length<=max?value.trim():null;
 const actionTypes=['直飞','抓板','转体','转体抓板','其他','无法判断'];
-const knownLegacyTypes=actionTypes.slice(0,4);
+const practiceTypes=actionTypes.slice(0,4);
 const masteryLevels=['','初学','能做但不稳定','能稳定完成'];
 
 export function normalizeJumpIntent(value){
@@ -41,7 +41,7 @@ function sourceActionType(candidate){
  if(actionTypes.includes(analysis?.practiceActionType))return analysis.practiceActionType;
  if(actionTypes.includes(analysis?.recognizedAction?.type))return analysis.recognizedAction.type;
  const legacy=goalText(candidate.actionType),action=goalText(candidate.action);
- return knownLegacyTypes.includes(legacy)?legacy:knownLegacyTypes.includes(action)?action:'无法判断';
+ return practiceTypes.includes(legacy)?legacy:practiceTypes.includes(action)?action:'无法判断';
 }
 
 /** Freeze this returned snapshot only after a successful analysis of the record. */
@@ -74,7 +74,12 @@ export function getTrainingContext(record,records=[]){
    if(!object(report)||(Object.hasOwn(report,'trainingGoalKey')&&report.trainingGoalKey!==goalKeyForRecord(candidate)))continue;
    if(session&&report.trainingGoalKey!==goalKey)continue;
    const next=report.analysis?.nextJump;
-   const previousFocus=focusSnapshot({sourceId:candidate.id,sourceCreatedAt:trainingAttemptTime(candidate),instruction:next?.instruction,check:next?.check,...(automatic?{actionType:sourceActionType(candidate)}:{})},record);
+   const actionType=automatic?sourceActionType(candidate):null;
+   // An untyped cue can never match a future action. Carry a known practice
+   // type through an uncertain jump, but don't propagate an ungradable fallback.
+   if(!session&&automatic&&candidate.actionMode==='auto'&&[5,6].includes(report.analysis?.schemaVersion)
+     &&!practiceTypes.includes(actionType))continue;
+   const previousFocus=focusSnapshot({sourceId:candidate.id,sourceCreatedAt:trainingAttemptTime(candidate),instruction:next?.instruction,check:next?.check,...(automatic?{actionType}:{})},record);
    if(previousFocus)return finish({goalKey,previousFocus});
   }
   index=end;

@@ -114,6 +114,21 @@ test('automatic cue lineage prefers practice action type even when the last jump
  assert.equal(getTrainingContext(current,[previous]).previousFocus.actionType,'无法判断');
 });
 
+test('an unclassified first report cannot trap all later jumps in an ungradable practice cue',()=>{
+ const unknown=analyzed('unknown',10,{actionMode:'auto',actionType:'无法判断'});
+ const next=record('next',20,{actionMode:'auto'});
+ Object.assign(unknown.analysis.analysis,{schemaVersion:6,recognizedAction:{type:'无法判断'},practiceActionType:null});
+ assert.equal(getTrainingContext(next,[unknown]).previousFocus,null);
+ // Older sessions may have already repeated a generic cue on a clearly identified jump.
+ const stuck=analyzed('stuck',15,{actionMode:'auto',actionType:'转体'});
+ Object.assign(stuck.analysis.analysis,{schemaVersion:6,recognizedAction:{type:'转体'},practiceActionType:'无法判断',focusRelation:'uncertain'});
+ assert.equal(getTrainingContext(next,[unknown,stuck]).previousFocus,null);
+ const earlier=analyzed('known',5,{actionType:'转体'});
+ assert.equal(getTrainingContext(next,[earlier,unknown,stuck]).previousFocus.sourceId,'known');
+ unknown.analysis.analysis.practiceActionType='转体';
+ assert.equal(getTrainingContext(next,[earlier,unknown]).previousFocus.sourceId,'unknown');
+});
+
 test('automatic cue type falls back to recognized action, known legacy action and finally unknown',()=>{
  const previous=analyzed('previous',10,{actionMode:'auto',actionType:'自定义'}),current=record('next',20,{actionMode:'auto'});
  previous.analysis.analysis.recognizedAction={type:'转体'};

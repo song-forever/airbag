@@ -2,6 +2,15 @@
 export const MAX_ANALYSIS_FRAMES = 96;
 export const TARGET_ANALYSIS_FPS = 12;
 
+// Decimal inputs such as 0.7 - 0.2 can land just outside the allowed
+// duration. Snap only floating-point noise at the two validation boundaries.
+export function clipDuration(start, end) {
+  const duration = end - start;
+  if (Math.abs(duration - 0.5) < 1e-9) return 0.5;
+  if (Math.abs(duration - 60) < 1e-9) return 60;
+  return duration;
+}
+
 export function getFrameTimes(duration) {
   if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0.5 || duration > 60) {
     throw new RangeError('Analysis duration must be a finite number from 0.5 to 60 seconds.');
@@ -103,4 +112,38 @@ export function getAdaptiveFrameTimes(duration, { window } = {}) {
     denseFps: (dense.length - 1) * 1000 / denseSpanTicks,
     targetContextFps,
   };
+}
+
+/** Reuse up to eight submitted pictures for the local review strip. */
+export function selectReviewFrames(frames, analysis) {
+  const limit = 8;
+  if (frames.length <= limit) return frames.slice();
+  const selected = new Set();
+  const add = time => {
+    const index = frames.findIndex(frame => frame.time === time);
+    if (index >= 0 && selected.size < limit) selected.add(index);
+  };
+  for (const stage of analysis.stages || []) add(stage.time);
+  add(analysis.nextJump?.time);
+  add(analysis.followUp?.time);
+  const features = analysis.recognizedAction?.features;
+  if (features?.grab?.state === 'yes') add(features.grab.evidence[0]?.time);
+  if (features?.rotation?.state === 'yes') {
+    const turn = features.rotation.evidence;
+    add(turn[0]?.time);
+    add(turn.at(-1)?.time);
+  }
+  // Fill uncovered parts of the sampled sequence, keeping its dense region
+  // well represented. Never fabricate a timestamp or request another image.
+  if (!selected.size) selected.add(0);
+  while (selected.size < limit) {
+    let best = 0, largest = -1;
+    for (let i = 0; i < frames.length; i++) {
+      let gap = frames.length;
+      for (const index of selected) gap = Math.min(gap, Math.abs(index - i));
+      if (gap > largest) { largest = gap; best = i; }
+    }
+    selected.add(best);
+  }
+  return [...selected].sort((a,b) => a-b).map(index => frames[index]);
 }

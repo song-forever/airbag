@@ -164,8 +164,8 @@
             <details class="trim-panel">
               <summary>分析片段 <span id="trimLabel"></span></summary>
               <div class="trim-fields">
-                <label>开始（秒）<input type="number" id="trimStart" min="0" step="0.1"></label>
-                <label>结束（秒）<input type="number" id="trimEnd" min="0" step="0.1"></label>
+                <label>开始（秒）<input type="number" id="trimStart" min="0" step="0.001" inputmode="decimal"></label>
+                <label>结束（秒）<input type="number" id="trimEnd" min="0" step="0.001" inputmode="decimal"></label>
                 <button class="button small soft" id="applyTrimBtn" type="button">应用片段</button>
               </div>
               <p class="micro-note">可选择 0.5 至 60 秒。应用后，回放和分析都从新起点开始，原始视频保留。</p>
@@ -297,6 +297,6 @@
 </dialog>
 
 <div class="toast" id="toast" role="status" hidden></div>
-<script type="module" src="./app.js?v=0.16.3"></script>
+<script type="module" src="./app.js?v=0.17.0"></script>
 </body>
 </html>
